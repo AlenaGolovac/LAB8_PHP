@@ -1,9 +1,11 @@
 <?php
 declare(strict_types=1);
 
-// Практична робота №7
+require_once __DIR__ . '/bootstrap.php';
+require_once __DIR__ . '/csrf.php';
+
+// Практична робота №8
 // Варіант 11 — Система обліку студентів/оцінок
-// Крок 6 — реалізація файлового кешування
 
 ini_set('display_errors', '0');
 ini_set('log_errors', '1');
@@ -133,7 +135,10 @@ function countedExecute(
 function getCacheDirectory(): string {
     return sys_get_temp_dir()
         . '/lab7_students_'
-        . hash('sha256', __DIR__);
+        . hash(
+            'sha256',
+            __DIR__ . '|' . (getenv('LAB8_DB_NAME') ?: 'students_db')
+        );
 }
 
 // Формування шляху до файлу кешу
@@ -413,6 +418,7 @@ function createStudent(PDO $pdo): never {
 
     // Інвалідація кешу після зміни бази даних
     invalidateCache();
+    csrfRotate();
 
     // Отримання ID нового студента
     $newId = (int)$pdo->lastInsertId();
@@ -534,10 +540,135 @@ function getTopStudent(): never {
     ]);
 }
 
+// Зміна середнього бала
+function updateGrade(PDO $pdo): never {
+    $input = getPostData();
+
+    $id = filter_var(
+        $input['id'] ?? null,
+        FILTER_VALIDATE_INT,
+        ['options' => ['min_range' => 1]]
+    );
+
+    $grade = $input['average_grade'] ?? null;
+
+    if ($id === false || $id === null ||
+        !is_numeric($grade) ||
+        !is_finite((float)$grade) ||
+        (float)$grade < 0 ||
+        (float)$grade > 100) {
+        errorResponse(400, 'Некоректний ID або середній бал');
+    }
+
+    $stmt = $pdo->prepare(
+        'UPDATE students SET average_grade = :grade WHERE id = :id'
+    );
+
+    countedExecute($stmt, [
+        'grade' => round((float)$grade, 2),
+        'id' => $id
+    ]);
+
+    if ($stmt->rowCount() === 0) {
+        $check = $pdo->prepare(
+            'SELECT id FROM students WHERE id = :id'
+        );
+
+        countedExecute($check, ['id' => $id]);
+
+        if ($check->fetch() === false) {
+            errorResponse(404, 'Студента не знайдено');
+        }
+    }
+
+    invalidateCache();
+    csrfRotate();
+
+    sendResponse(200, [
+        'success' => true,
+        'message' => 'Середній бал змінено'
+    ]);
+}
+
+// Видалення студента
+function deleteStudent(PDO $pdo): never {
+    $input = getPostData();
+
+    $id = filter_var(
+        $input['id'] ?? null,
+        FILTER_VALIDATE_INT,
+        ['options' => ['min_range' => 1]]
+    );
+
+    if ($id === false || $id === null) {
+        errorResponse(400, 'Некоректний ID');
+    }
+
+    $stmt = $pdo->prepare(
+        'DELETE FROM students WHERE id = :id'
+    );
+
+    countedExecute($stmt, ['id' => $id]);
+
+    if ($stmt->rowCount() === 0) {
+        errorResponse(404, 'Студента не знайдено');
+    }
+
+    invalidateCache();
+    csrfRotate();
+
+    sendResponse(200, [
+        'success' => true,
+        'message' => 'Студента видалено'
+    ]);
+}
+
+// Масова зміна середніх балів за групою
+function bulkUpdateGrades(PDO $pdo): never {
+    $input = getPostData();
+
+    $group = $input['group_name'] ?? null;
+    $grade = $input['average_grade'] ?? null;
+
+    if (!is_string($group) ||
+        trim($group) === '' ||
+        mb_strlen(trim($group), 'UTF-8') > 50 ||
+        !is_numeric($grade) ||
+        !is_finite((float)$grade) ||
+        (float)$grade < 0 ||
+        (float)$grade > 100) {
+        errorResponse(400, 'Некоректна група або середній бал');
+    }
+
+    $stmt = $pdo->prepare(
+        'UPDATE students
+         SET average_grade = :grade
+         WHERE group_name = :group_name'
+    );
+
+    countedExecute($stmt, [
+        'grade' => round((float)$grade, 2),
+        'group_name' => trim($group)
+    ]);
+
+    $updated = $stmt->rowCount();
+
+    invalidateCache();
+    csrfRotate();
+
+    sendResponse(200, [
+        'success' => true,
+        'message' => 'Масову зміну оцінок виконано',
+        'updated_students' => $updated
+    ]);
+}
+
 // Підключення до бази даних MySQL
 function connectDatabase(): PDO {
     return new PDO(
-        'mysql:host=localhost;port=3306;dbname=students_db;charset=utf8mb4',
+        'mysql:host=localhost;port=3306;dbname='
+            . (getenv('LAB8_DB_NAME') ?: 'students_db')
+            . ';charset=utf8mb4',
         'root',
         '',
         [
@@ -568,10 +699,9 @@ if ($method !== 'GET' && $method !== 'POST') {
 
 // Перевірка параметрів маршрутизації
 if ($method === 'GET' && $action !== null) {
-    errorResponse(
-        400,
-        'Параметр action не підтримується для GET'
-    );
+    header('Allow: POST');
+
+    errorResponse(405, 'Дія дозволена тільки через POST');
 }
 
 if ($method === 'POST' && $id !== null) {
@@ -584,13 +714,24 @@ if ($method === 'POST' && $id !== null) {
 if (
     $method === 'POST' &&
     $action !== null &&
-    $action !== 'top'
+    !in_array($action, ['top', 'update_grade', 'delete', 'bulk_grade'], true)
 ) {
     errorResponse(400, 'Невідома дія');
 }
 
 // Виконання API-запитів
 try {
+    // Перевірка CSRF-токена
+    if ($method === 'POST' && !csrfValid()) {
+        errorResponse(403, 'Недійсний CSRF-токен');
+    }
+
+    // Перевірка прав користувача
+    if ($method === 'POST' &&
+        $action !== 'top' &&
+        ($_SESSION['role'] ?? '') !== 'teacher') {
+        errorResponse(403, 'Недостатньо прав доступу');
+    }
 
     // POST — доменна дія action=top
     // При CACHE HIT підключення до MySQL не потрібне
@@ -609,11 +750,31 @@ try {
         getStudentById($pdo, $id);
     }
 
+    // Редагування середнього бала
+    if ($action === 'update_grade') {
+        updateGrade($pdo);
+    }
+
+    // Масова зміна оцінок
+    if ($action === 'bulk_grade') {
+        bulkUpdateGrades($pdo);
+    }
+
+    // Видалення студента
+    if ($action === 'delete') {
+        deleteStudent($pdo);
+    }
+
     // POST — створення студента
     createStudent($pdo);
 
 } catch (PDOException $e) {
-    error_log('Database error in api.php: ' . $e->getCode());
+    error_log(
+        'Database error in api.php: '
+        . $e->getCode()
+        . ': '
+        . $e->getMessage()
+    );
 
     errorResponse(
         500,
@@ -622,7 +783,10 @@ try {
 
 } catch (Throwable $e) {
     error_log(
-        'Server error in api.php: ' . get_class($e)
+        'Server error in api.php: '
+        . get_class($e)
+        . ': '
+        . $e->getMessage()
     );
 
     errorResponse(
